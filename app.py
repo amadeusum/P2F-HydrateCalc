@@ -1,6 +1,6 @@
 #This work is licensed under the Creative Commons Attribution-ShareAlike 4.0 International License. To view a copy of this license, visit https://creativecommons.org/licenses/by-sa/4.0/.
 #Created by Karsten Kunneman and Amadeu K. Sum at the Colorado School of Mines
-#©2025, All Rights Reserved
+#©2026, All Rights Reserved
 
 #Page layout follows the HLS Correlation web app: header, introduction, numbered inputs, table and plot, equations.
 
@@ -663,15 +663,8 @@ with st.container(key="method"):
     st.latex(r"T = \frac{T_0}{1 - \beta_{\mathrm{gas}}\,T_0 \ln a_w}, \qquad \ln a_w = \ln a_{w,\mathrm{salt}} + \sum_{k} \ln a_{w,\mathrm{OI},k}")
     st.markdown("Salts and organic inhibitors (OI) use the same form in the effective mole fraction *X*:")
     st.latex(r"\ln a_w = B_1 X + B_2 X^2 + B_3 X^3")
-    coefficients = [("Salts", -1.06152, 3.25726, -37.2263)] + [(pretty(r[0]), r[2], r[3], 0) for r in core.inhibitorData]
-    st.markdown('<table class="coef"><thead><tr><th>Species</th><th><i>B</i><sub>1</sub></th><th><i>B</i><sub>2</sub></th><th><i>B</i><sub>3</sub></th></tr></thead><tbody>'
-                + "".join("<tr>" + "".join(f"<td>{str(v).replace('-', '−')}</td>" for v in row) + "</tr>" for row in coefficients) + "</tbody></table>", unsafe_allow_html=True)
-    st.latex(r"X_{\mathrm{salt}} = \sum_{j}\sum_{i} \lvert z_{ij}\rvert\, \frac{n_{ij}}{\sum n_{ij} + n_{\mathrm{H_2O}}}, \qquad n_{ij} = \nu_{ij}\,\frac{w_j}{M_j}, \qquad n_{\mathrm{H_2O}} = \frac{100 - \sum_j w_j}{M_{\mathrm{H_2O}}}")
-    st.latex(r"X_{\mathrm{OI},k} = \frac{n_{\mathrm{OI},k}}{\sum n_{ij} + n_{\mathrm{H_2O}} + \sum_{k} n_{\mathrm{OI},k}}, \qquad n_{\mathrm{OI},k} = \frac{w_k}{\left(1 - w_k/100\right) M_k}")
-    st.markdown("""ZnCl₂ and ZnBr₂ inputs first pass through fitted conversion polynomials:""")
-    st.latex(r"\begin{aligned} w_{\mathrm{ZnCl_2}}^{\mathrm{eff}} &= -7.9293\times10^{-5}\,w^3 + 0.0081614\,w^2 + 0.56761\,w \\ w_{\mathrm{ZnBr_2}}^{\mathrm{eff}} &= -5.5266\times10^{-4}\,w^3 + 0.037216\,w^2 + 0.2608\,w \end{aligned}")
     st.markdown('<h2 style="margin-top:28px">References</h2>', unsafe_allow_html=True)
-    st.markdown("""**To cite this tool:** K. Kunneman and A. K. Sum, “p2f-hydratecalc: A web Python-based tool for the prediction of natural gas hydrate equilibrium and inhibition.” [doi:10.1016/j.softx.2025.102422](https://doi.org/10.1016/j.softx.2025.102422)
+    st.markdown("""**To cite this tool:** K. Kunneman, A. K. Sum, “p2f-hydratecalc: A Web Python-Based Tool for the Prediction of Natural Gas Hydrate Equilibrium and Inhibition,” *SoftwareX*, **32**, 102422 (2025). [doi:10.1016/j.softx.2025.102422](https://doi.org/10.1016/j.softx.2025.102422)
 
 1. J. B. Klauda and S. I. Sandler, “A fugacity model for gas hydrate phase equilibria,” *Ind. Eng. Chem. Res.* **39** (2000). [doi:10.1021/ie000322b](https://doi.org/10.1021/ie000322b)
 2. J. B. Klauda and S. I. Sandler, “Phase behavior of clathrate hydrates: a model for single and multiple gas component hydrates,” *Chem. Eng. Sci.* **58** (2003). [doi:10.1016/S0009-2509(02)00435-9](https://doi.org/10.1016/S0009-2509%2802%2900435-9)
@@ -683,4 +676,4 @@ Source code: [github.com/amadeusum/P2F-HydrateCalc](https://github.com/amadeusum
 
 with st.container(key="foot"):
     st.markdown("""<p class="disc first"><b>Disclaimer:</b> The model and predictions have been tested and verified to be accurate based on extensive comparison with available literature data. However, this web app is provided as is and as available without any warranties of any kind, either express or implied, including, but not limited to, implied warranties of use, merchantability, fitness for a particular purpose, and non-infringement.</p>
-<p class="disc">Developed by Karsten Kunneman in collaboration with Prof. Amadeu K. Sum at the Colorado School of Mines. Version 2 was developed with the assistance of Claude (Anthropic). ©2025, All Rights Reserved. Licensed under <a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA 4.0</a>.</p>""", unsafe_allow_html=True)
+<p class="disc">Original version developed by Karsten Kunneman in collaboration with Prof. Amadeu K. Sum at the Colorado School of Mines. Version 2 was developed with the assistance of Claude (Anthropic). ©2026, All Rights Reserved. Licensed under <a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA 4.0</a>.</p>""", unsafe_allow_html=True)

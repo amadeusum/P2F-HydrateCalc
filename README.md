@@ -1,5 +1,6 @@
 A Web Python-Based Tool for the Prediction of Natural Gas Hydrates Equilibrium and Inhibition.
-Developed by Karsten Kunneman in collaboration with Prof. Amadeu K. Sum at the Colorado School of Mines
+Original version developed by Karsten Kunneman in collaboration with Prof. Amadeu K. Sum at the Colorado School of Mines.
+Version 2 was developed with the assistance of Claude (Anthropic).
 
 Version 2.0.0 - 12/30/2026
 
@@ -22,7 +23,8 @@ This tool is based primarily on the following models:
    organic inhibitors by Y. Hu, J.-H. Sa, B. R. Lee, and A. K. Sum [doi: 10.1002/aic.16369]
 
 To cite this tool, please cite:
-p2f-hydratecalc: A web Python-based tool for the prediction of natural gas hydrate equilibrium and inhibition by Karsten Kunneman and Amadeu K. Sum [doi: 10.1016/j.softx.2025.102422]
+K. Kunneman, A. K. Sum, "p2f-hydratecalc: A Web Python-Based Tool for the Prediction of Natural Gas Hydrate
+Equilibrium and Inhibition," SoftwareX, 32, 102422 (2025). [doi: 10.1016/j.softx.2025.102422]
 
 For Questions, Suggestions, or Bug Reports, please contact Prof. Amadeu K. Sum: asum@mines.edu
 
@@ -32,7 +34,7 @@ available literature data. However, this web app is provided "as is" and "as ava
 warranties of any kind, either express or implied, including, but not limited to, implied warranties of 
 use, merchantability, fitness for a particular purpose, and non-infringement.
 
-©2025, All Rights Reserved
+©2026, All Rights Reserved
 Full source code available at https://github.com/amadeusum/P2F-HydrateCalc
 This work is licensed under the Creative Commons Attribution-ShareAlike 4.0 International License.
 To view a copy of this license, visit https://creativecommons.org/licenses/by-sa/4.0/.
