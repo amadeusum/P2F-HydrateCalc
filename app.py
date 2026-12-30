@@ -2,636 +2,685 @@
 #Created by Karsten Kunneman and Amadeu K. Sum at the Colorado School of Mines
 #©2025, All Rights Reserved
 
+#Page layout follows the HLS Correlation web app: header, introduction, numbered inputs, table and plot, equations.
+
+import base64
+import csv
+import html
+import io
+import math
+import re
+
+import numpy
+import pandas as pd
+import plotly.graph_objects as go
+import streamlit as st
+
 import simFunctions
 import p2f_HydrateCalcLib.core as core
 import p2f_HydrateCalcLib.model as model
-import streamlit as st
-import pandas as pd
-import numpy
-import matplotlib.pyplot as plt
-from matplotlib import font_manager as fmgr, rcParams
-import time
-import io
-import base64
-import math
 
-fontPath="static/ARIAL.TTF"
-fmgr.fontManager.addfont(fontPath)
-fprop = fmgr.FontProperties(fname=fontPath)
-fname = fprop.get_name()
-rcParams["font.family"] = fname
-st.set_page_config(
-        page_title="P2F Hydrate Calculator",
-        page_icon="thumbnail_P2F_logo(green).png",
-    )
+VERSION = "2.0.0"
+VERSION_DATE = "2026.12"
+BLUE, RED, INK, MUTE, LINE = "#0b4f8a", "#c1121f", "#10131a", "#5a6070", "#dfe2e8"
+TRACE_MAX_PRESSURE = 20E6 #Pa, how far a near-vertical L-H-L line is drawn
 
-@st.cache_data
-def equilibrium(definedVariable, components, moleFractions, T=None, P=None):
-    simulation = model.KlaudaSandler2003(components, moleFractions, definedVariable, T, P)
-    eqTemperature = simulation.temperature
-    eqPressure = simulation.pressure
-    eqStructure = simulation.eqStructure
-    eqFractions = simulation.eqFrac
-    hydrationNumber = simulation.hydrationNumber
-    hydrateDensity = [simulation.hydrateDensity, simulation.storageDensity]
-    eqPhase = simulation.eqPhase
-    freezingPoint = simulation.freezingPoint
-    return eqTemperature, eqPressure, eqStructure, eqFractions, hydrationNumber, hydrateDensity, eqPhase, freezingPoint
+st.set_page_config(page_title="P2F Hydrate Calculator", page_icon="thumbnail_P2F_logo(green).png", layout="wide")
 
 IDs, compounds = simFunctions.getComponents()
-componentList = []
-for i in range(len(IDs)):
-    componentList.append(compounds[i])
+salts, inhibitors = [list(names) for names in simFunctions.getInhibitors()]
+maxConcs = [float(row[5]) for row in core.inhibitorData]
 
-st.image("Mines-horiz-white.png",width=400)
+SUBSCRIPTS = str.maketrans("0123456789", "₀₁₂₃₄₅₆₇₈₉")
+SHORT_NAMES = {"Methanol": "MeOH", "Ethanol": "EtOH", "Glycerol": "GLY", "Monoethylene Glycol": "MEG", "Diethylene Glycol": "DEG", "Triethylene Glycol": "TEG"}
 
-c1, c2 = st.columns([2,0.9], gap="small")
-with c1:
-    st.title('Gas Hydrate Equilibrium Predictions Calculator')
-with c2:
-    #st.markdown("[![Phases to Flow Laboratory](thumbnail_P2F_logo(green) (FULL).png)](people.mines.edu/asum/)", unsafe_allow_html=True)
-   st.markdown(
-        f"""
-        <div style="display: flex; align-items: center; height: 100%; padding-top: 25px;">
-            <a href="https://people.mines.edu/asum/">
-                <img src="data:image/png;base64,{base64.b64encode(open("thumbnail_P2F_logo(green) (FULL).png", "rb").read()).decode()}" width="100%">
-            </a>
-        </div>
-        """, 
-        unsafe_allow_html=True
-    )
+def pretty(name):
+    return SHORT_NAMES.get(name, name.translate(SUBSCRIPTS))
 
-st.caption('Version 1.4.2 (last update: 2025.12)')
 
-programType = st.radio("Calculation Type", ["Equilibrium Calculation", "Minimum Concentration Calculation"], horizontal=True)
+# ---------------------------------------------------------------- calculations
 
-if programType == "Equilibrium Calculation":
-    def reset_widgets():
-        for key in st.session_state.items():
-            del st.session_state[key]
+@st.cache_data(show_spinner=False, max_entries=5000)
+def equilibrium(components, moleFractions, definedVariable, value):
+    """One equilibrium point. value is T (K) or P (Pa). structure is None if no hydrate structure could be solved."""
+    kwargs = {"temperature": value} if definedVariable == "T" else {"pressure": value}
+    try:
+        m = model.KlaudaSandler2003(list(components), list(moleFractions), definedVariable, **kwargs)
+        structure = m.eqStructure
+    except (ValueError, ArithmeticError, RuntimeError):
+        structure = None
+    if structure is None:
+        return {"T": value if definedVariable == "T" else math.nan, "P": value if definedVariable == "P" else math.nan,
+                "structure": None, "phase": "", "frac": [[0.]*len(components)]*2, "n": None, "density": None, "storage": None}
+    return {"T": float(m.temperature), "P": float(m.pressure), "structure": structure, "phase": m.eqPhase,
+            "frac": m.eqFrac.tolist(), "n": m.hydrationNumber, "density": m.hydrateDensity, "storage": m.storageDensity}
 
-    #User temperature and guess pressure input file w/ template
-    if st.toggle("Upload Temperatures/Pressures", False) == True:
-        csvGuesses = st.file_uploader("Upload a .csv file containing temperatures/pressures, (optional) guess pressures/temperatures, and (optional) compositions for each point.", ['csv'])
-        csvTemplate = st.download_button("Guess File Template", open("Input Template.csv", encoding='utf-8'), file_name="Input Template.csv")
-        manualComp = False
-    else:
-        csvGuesses = None
-        manualComp = True
-    
-    if csvGuesses != None:
-        manualComp = st.toggle('Manual Component Input', False)
-        userGuess = st.toggle('Guess from File?', False)
+@st.cache_data(show_spinner=False)
+def upperQuadruplePoint(componentID):
+    return simFunctions.upperQuadruplePoint(componentID)
 
-    components = []
-    moleFractions = []
-    if csvGuesses == None or manualComp == True:
-        #Mole Fraction Input Table
-        massFraction = st.toggle("Input Mass Fractions", False)
-        c1, c2, c3 = st.columns([1, 0.9, 1.1], gap="small")
-        with c1:
-            if massFraction == False:
-                compDf = pd.DataFrame([])
-                compDf = pd.concat([compDf, pd.DataFrame([{'Component': componentList[0], 'Mole Fraction': 1.}])], ignore_index=True)
-                for i in range(len(componentList)-1):
-                    compDf = pd.concat([compDf, pd.DataFrame([{'Component': componentList[i+1], 'Mole Fraction': 0.}])], ignore_index=True)
+def calculatePoint(x, definedVariable, value, saltConcs, inhibitorConcs, customBeta):
+    """Equilibrium for the 10 mole fractions x, plus the inhibited temperature from the HLS correlation."""
+    p = dict(equilibrium(tuple(IDs), tuple(x), definedVariable, float(value)))
+    p["x"] = x
+    p["beta"] = p["Tinh"] = None
+    if p["structure"] is not None:
+        p["beta"] = core.betaGas(p["structure"], customBeta)
+        p["Tinh"] = float(core.HuLeeSum(p["T"], saltConcs, inhibitorConcs, p["beta"]))
+    return p
 
-                inputCompDf = st.data_editor(compDf, hide_index=True, column_config={
-                    "Component": st.column_config.TextColumn("Component", disabled=True),
-                    "Mole Fraction": st.column_config.NumberColumn("Mole Fraction"),
-                })
+def curvePoints(x, definedVariable, low, high, number, inhibited):
+    """Points of a smooth curve between low and high, following a near-vertical L-H-L line where there is one."""
+    values = numpy.linspace(low, high, number) if definedVariable == "T" else numpy.geomspace(low, high, number)
+    points = [calculatePoint(x, definedVariable, v, *inhibited) for v in values]
+    line = [p for p in points if p["structure"] is not None]
+    guests = [i for i, xi in enumerate(x) if xi > 0]
+    quadruple = upperQuadruplePoint(IDs[guests[0]]) if len(guests) == 1 else None
+    if quadruple:
+        Tq, Pq = quadruple
+        inside = low < Tq < high if definedVariable == "T" else low < Pq < high
+        if inside:
+            line.append(calculatePoint(x, "P", Pq, *inhibited))
+            #No solution above the quadruple point when T is given: the line leans back, so it is followed in P
+            if definedVariable == "T" and any(p["structure"] is None and p["T"] > Tq for p in points):
+                line += [calculatePoint(x, "P", v, *inhibited) for v in numpy.geomspace(Pq*1.01, TRACE_MAX_PRESSURE, 12)]
+    line = [p for p in line if p["structure"] is not None]
+    line.sort(key=lambda p: p["P"])
+    return points, line, quadruple
 
-                moleFracInput = inputCompDf['Mole Fraction'].tolist()
 
-                for i in range(len(componentList)):
-                    components.append(i + 1)
-                    moleFractions.append(round(moleFracInput[i],4))
+# ---------------------------------------------------------------- page style
 
-                moleFractions = numpy.nan_to_num(moleFractions, nan=0)
-                    
+st.markdown("""<style>
+@import url('https://fonts.googleapis.com/css2?family=Inter:ital,wght@0,400;0,500;0,600;0,700;1,400;1,500&display=swap');
+:root{--ink:#10131a;--mute:#5a6070;--line:#dfe2e8;--pan:#f6f7f9;--pru:#0b4f8a;--car:#c1121f;--side:max(5vw,16px,calc((100vw - 1240px)/2))}
+html,body,.stApp,.stApp p,.stApp li,.stApp label,.stApp input,.stApp button,.stApp h1,.stApp h2,.stApp table{font-family:Inter,system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif}
+[data-testid=stHeader]{background:transparent;height:0;min-height:0}
+[data-testid=stDecoration],#MainMenu{display:none}
+[data-testid=stMainBlockContainer]{max-width:none;padding:0}
+[data-testid=stMainBlockContainer]>div>[data-testid=stVerticalBlock]{gap:0}
+[data-testid=stHeaderActionElements]{display:none}
+.stApp h2{font-size:21px;font-weight:600;letter-spacing:-.01em;margin:0 0 12px;padding:0;color:var(--ink)}
+.stApp .small{font-size:13.5px;line-height:1.5;color:var(--mute);margin:0 0 8px}
+.stApp a{color:var(--pru);text-underline-offset:2px}
+.element-container:has(style:only-child){display:none}
+/* bands */
+.st-key-inputs,.st-key-results,.st-key-method,.st-key-foot{padding:22px var(--side)}
+.st-key-results{background:var(--pan);padding-top:32px;padding-bottom:36px}
+.st-key-method{padding-top:44px}
+.st-key-foot{padding-top:0;padding-bottom:40px}
+.st-key-method [data-testid=stMarkdownContainer],.st-key-method .stLatex,.st-key-foot [data-testid=stMarkdownContainer]{max-width:900px}
+.st-key-method{gap:14px}
+/* header */
+.hero{background:linear-gradient(115deg,#0d1a22 0%,#13303d 60%,#1d4a5c 100%);color:#eef3f5;padding:clamp(28px,4vw,52px) var(--side)}
+.hero .in{display:grid;grid-template-columns:auto minmax(0,1fr);gap:clamp(20px,3.5vw,48px);align-items:center}
+.hero img{display:block;width:clamp(180px,22vw,260px);height:auto}
+.hero .tb{border-left:1px solid rgba(255,255,255,.22);padding-left:clamp(20px,3.5vw,48px)}
+.stApp .hero h1{font-size:clamp(30px,4vw,44px);line-height:1.08;font-weight:700;letter-spacing:-.02em;color:#fff;margin:0 0 10px;padding:0;text-wrap:balance}
+.stApp .hero p.sub{font-size:18px;line-height:1.4;margin:0 0 14px;color:#cfdde3;max-width:60ch;text-wrap:balance}
+.hero .ver{display:inline-block;font-size:14px;padding:3px 10px;border:1px solid rgba(255,255,255,.3);border-radius:999px;color:#e5edf0;margin:0 0 12px}
+.stApp .hero p.aff{font-size:14px;color:#a9bec7;margin:0}
+.stApp .hero p.contact{margin:10px 0 0;padding-top:10px;border-top:1px solid rgba(255,255,255,.16);font-size:14px;color:#cfdde3}
+.hero .contact svg{vertical-align:-3px;margin-right:8px;color:#8fc3d6}
+.hero .contact strong{font-weight:600;color:#fff}
+.stApp .hero a{color:#9fd3e6}
+/* introduction */
+.intro{padding:clamp(24px,4vw,56px) var(--side) 8px;display:grid;grid-template-columns:minmax(0,4fr) minmax(0,7fr);gap:clamp(20px,3.5vw,48px);align-items:start;color:var(--ink)}
+.stApp .intro p{margin:0 0 10px;font-size:16px;line-height:1.55}
+.stApp .intro p.small{font-size:13.5px}
+.stApp .steps{list-style:none;margin:0;padding:0;border-top:1px solid var(--line)}
+.stApp .steps li{display:grid;grid-template-columns:2em minmax(0,11em) minmax(0,1fr);gap:4px 12px;margin:0;padding:9px 0;border-bottom:1px solid var(--line);align-items:baseline;font-size:16px}
+.steps .n{font-weight:600;color:var(--pru)}
+.stApp .steps li.out{grid-template-columns:2em minmax(0,1fr);border-bottom:0;color:var(--mute);font-size:15px}
+/* inputs */
+.leg{font-weight:600;font-size:17px;border-top:1px solid var(--line);padding-top:12px;margin:4px 0 0;color:var(--ink)}
+.st-key-inputs [data-testid=stVerticalBlock]{gap:9px}
+.st-key-inputs [data-testid=stHorizontalBlock]{gap:9px 14px}
+.st-key-row1>div>[data-testid=stHorizontalBlock],.st-key-row1>[data-testid=stHorizontalBlock],.st-key-row2>div>[data-testid=stHorizontalBlock],.st-key-row2>[data-testid=stHorizontalBlock]{gap:18px clamp(20px,3vw,40px)}
+[data-testid=stNumberInput] button{display:none}
+[data-testid=stNumberInputContainer]{border:1px solid var(--line);border-radius:6px;background:#fff}
+[data-testid=stNumberInput] input{background:#fff;font-size:16px}
+[data-testid=stNumberInput] input:disabled{background:var(--pan);color:var(--mute);-webkit-text-fill-color:var(--mute)}
+[data-testid=stWidgetLabel] p{font-size:14px;color:var(--ink)}
+[data-testid=stWidgetLabel] em{font-style:normal;color:var(--mute);font-size:13px}
+.st-key-inputs [data-testid=InputInstructions]{display:none}
+.stButton button,.stDownloadButton button{min-height:44px;border-radius:6px;border:1px solid var(--line);background:var(--pan);color:var(--ink)}
+.st-key-results .stDownloadButton button{background:#fff}
+/* segmented choices */
+.stRadio>div[role=radiogroup]{display:flex;flex-wrap:nowrap;gap:0;border:1px solid var(--line);border-radius:6px;overflow:hidden;background:#fff}
+.stRadio,.stRadio>div{width:100%}
+.stRadio [role=radiogroup]>label{flex:1;justify-content:center;margin:0;padding:9px 8px;cursor:pointer}
+.stRadio [role=radiogroup]>label>div:first-child{display:none}
+.stRadio [role=radiogroup]>label p{font-size:15px;text-align:center}
+.stRadio [role=radiogroup]>label:has(input:checked){background:var(--ink)}
+.stRadio [role=radiogroup]>label:has(input:checked) p{color:#fff}
+.stRadio [role=radiogroup]>label:has(input:focus-visible){outline:2px solid var(--pru);outline-offset:-2px}
+.st-key-task,.st-key-task .stRadio{max-width:640px!important;margin-bottom:8px}
+.leg,.intro,.hero,.key,.stApp [data-baseweb=select]{font-family:Inter,system-ui,sans-serif}
+.stApp [data-testid=stMarkdownContainer]:has(>.leg,>.small,>.key,>.msg,>.tbl,>.coef,>h2){margin-bottom:0}
+.st-key-inputs [data-baseweb=select]>div,.st-key-inputs [data-testid=stTextInputRootElement]{background:#fff;border:1px solid var(--line);border-radius:6px}
+[data-testid=stTextInputRootElement] input:disabled{background:var(--pan)}
+@media(min-width:901px){.st-key-row1 [data-testid=stHorizontalBlock],.st-key-row2 [data-testid=stHorizontalBlock],.st-key-results [data-testid=stHorizontalBlock]{flex-wrap:nowrap}
+ .st-key-inputs [data-testid=stColumn],.st-key-results [data-testid=stColumn]{min-width:0}}
+/* results */
+.tbl{max-height:520px;overflow:auto;border-top:1px solid var(--line)}
+.stApp .tbl table,.stApp table.coef{border-collapse:collapse;width:100%;font-size:15px;margin:0;color:var(--ink)}
+.stApp .tbl th,.stApp .tbl td,.stApp table.coef th,.stApp table.coef td{padding:6px;border:0;border-bottom:1px solid var(--line);text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.stApp .tbl th,.stApp table.coef th{font-weight:600;font-size:13.5px;line-height:1.25;white-space:normal;vertical-align:bottom;color:var(--ink)}
+.tbl th{position:sticky;top:0;background:var(--pan)}
+.stApp .tbl th:first-child,.stApp .tbl td:first-child,.stApp table.coef th:first-child,.stApp table.coef td:first-child{text-align:left}
+.stApp table.coef{max-width:420px;margin:8px 0 16px}
+.stApp p.msg{color:var(--car);font-size:14px;margin:0 0 6px}
+.key{display:flex;flex-wrap:wrap;gap:4px 18px;font-size:14px;color:var(--ink)}
+.key i{display:inline-block;width:18px;height:3px;vertical-align:middle;margin-right:6px}
+.key i.dot{width:9px;height:9px;border-radius:50%;border:1.5px solid var(--ink)}
+.st-key-method p,.st-key-method li{font-size:16px;line-height:1.55}
+.st-key-method .katex-display{text-align:left;overflow-x:auto;overflow-y:hidden;margin:0;padding:8px 0 8px 14px;border-left:2px solid var(--line)}
+.st-key-method .katex-display>.katex{text-align:left}
+.stApp p.disc{font-size:13.5px;line-height:1.55;color:var(--mute);margin:0;padding-top:10px}
+.stApp p.disc.first{border-top:1px solid var(--line);padding-top:20px}
+[data-testid=stMain]{overflow-x:clip}
+.stMarkdown,.element-container,[data-testid=stMarkdownContainer]{max-width:100%}
+@media(max-width:900px){.intro{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:700px){.hero .in{grid-template-columns:minmax(0,1fr)}.hero .tb{border-left:0;padding-left:0;border-top:1px solid rgba(255,255,255,.22);padding-top:18px}
+ .stApp .steps li{grid-template-columns:2em minmax(0,1fr)}.steps li>span:last-child{grid-column:2}
+ .st-key-inputs [data-testid=stColumn] [data-testid=stHorizontalBlock]{flex-wrap:nowrap}
+ .st-key-inputs [data-testid=stColumn] [data-testid=stColumn]{min-width:0;flex:1 1 0}
+ .st-key-inputs .st-key-modes [data-testid=stHorizontalBlock]{flex-direction:column}}
+</style>""", unsafe_allow_html=True)
+
+@st.cache_data
+def imageData(path):
+    with open(path, "rb") as f:
+        return base64.b64encode(f.read()).decode()
+
+st.markdown(f"""<header class="hero"><div class="in">
+<a href="https://people.mines.edu/asum/"><img src="data:image/png;base64,{imageData('thumbnail_P2F_logo(green) (FULL).png')}" alt="Phases to Flow Laboratory"></a>
+<div class="tb">
+<h1>Gas Hydrate Equilibrium Calculator</h1>
+<p class="sub">Prediction of gas hydrate phase equilibria for pure and mixed gases, with salts and organic inhibitors</p>
+<div><span class="ver">Version {VERSION} ({VERSION_DATE})</span></div>
+<p class="aff">Phases to Flow Laboratory · Colorado School of Mines, Golden, CO</p>
+<p class="contact"><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M3 6h18v12H3z M3 6l9 7 9-7" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>For questions, contact <strong>Amadeu K. Sum</strong> · <a href="mailto:asum@mines.edu">asum@mines.edu</a></p>
+</div></div></header>
+<section class="intro"><div>
+<h2>What it calculates</h2>
+<p>The equilibrium temperature and pressure, structure and composition of gas hydrates, from the composition of the gas.</p>
+<p>The Klauda-Sandler fugacity model gives the fresh-water curve. The Hu-Lee-Sum (HLS) correlation then shifts it for any combination of salts and organic inhibitors.</p>
+<p class="small">Working equations are under <a href="#method">How it is calculated</a>.</p>
+</div><div>
+<h2>How to use it</h2>
+<ol class="steps">
+<li><span class="n">1</span><b>Gas composition</b><span>Enter mole or mass fractions. They are normalized for you.</span></li>
+<li><span class="n">2</span><b>Salts</b><span>Enter each salt in wt% based on water, within its solubility.</span></li>
+<li><span class="n">3</span><b>Organic inhibitors</b><span>Enter wt% based on the salt solution, up to the maximum shown.</span></li>
+<li><span class="n">4</span><b><i>β</i><sub>gas</sub></b><span>Keep the typical value for the structure, or enter your own.</span></li>
+<li><span class="n">5</span><b>Units</b><span>Choose the temperature and pressure units.</span></li>
+<li><span class="n">6</span><b>Points</b><span>Choose a range, a single point, or a file with your own data.</span></li>
+<li class="out"><span class="n">→</span><span>Results update after each entry. You can save the full data set and the plot.</span></li>
+</ol></div></section>""", unsafe_allow_html=True)
+
+
+# ---------------------------------------------------------------- inputs
+
+ss = st.session_state
+#Range and point inputs are kept here in K and Pa, so that they survive a change of units
+ss.setdefault("si", {"Tmin": 263.15, "Tmax": 288.15, "Pmin": 1.5E6, "Pmax": 15E6, "T": 278.15, "P": 5E6, "Tfresh": 283.15, "Twanted": 278.15})
+
+def heading(text):
+    st.markdown(f'<div class="leg">{text}</div>', unsafe_allow_html=True)
+
+def small(text):
+    st.markdown(f'<p class="small">{text}</p>', unsafe_allow_html=True)
+
+def message(text):
+    st.markdown(f'<p class="msg" role="alert">{html.escape(text)}</p>', unsafe_allow_html=True)
+
+def T_out(T):
+    return simFunctions.tempConversion(tempUnit, T, False)
+
+def P_out(P):
+    return simFunctions.pressureConversion(pressureUnit, P/1E6, False)
+
+def siInput(name, label):
+    """Number input for a temperature (name starts with T) or pressure in the chosen units; returns K or Pa."""
+    isT = name[0] == "T"
+    unit = tempUnit if isT else pressureUnit
+    key = f"{name}_{unit}"
+    toSI = (lambda v: simFunctions.tempConversion(unit, v, True)) if isT else (lambda v: simFunctions.pressureConversion(unit, v, True)*1E6)
+    if key not in ss:
+        ss[key] = float(round(T_out(ss.si[name]) if isT else P_out(ss.si[name]), 2 if isT else 3))
+    def store():
+        if ss[key] is not None:
+            ss.si[name] = toSI(ss[key])
+    value = st.number_input(f"{label} ({unit})", key=key, step=None, format="%.2f" if isT else "%.3f", on_change=store)
+    return toSI(value) if value is not None else ss.si[name]
+
+def grid(names, order, prefix, limits=None, default=None):
+    """Three-column grid of number inputs; order lists the row of the data file for each cell, None for an empty cell."""
+    for start in range(0, len(order), 3):
+        for column, i in zip(st.columns(3), order[start:start+3]):
+            if i is None:
+                continue
+            with column:
+                key = f"{prefix}{i}"
+                if key not in ss:
+                    ss[key] = default[i] if default else 0.
+                label = pretty(names[i]) + (f" · max {limits[i]:g}" if limits else "")
+                st.number_input(label, min_value=0., step=None, format="%g", key=key, help=None)
+    return [float(ss.get(f"{prefix}{i}") or 0.) for i in range(len(names))]
+
+def clearConcentrations():
+    for prefix, names in (("salt", salts), ("org", inhibitors)):
+        for i in range(len(names)):
+            ss[f"{prefix}{i}"] = 0.
+
+with st.container(key="inputs"):
+    with st.container(key="task"):
+        task = st.radio("Calculation", ["Hydrate equilibrium", "Minimum inhibitor concentration"], horizontal=True, label_visibility="collapsed")
+    equilibriumTask = task == "Hydrate equilibrium"
+
+    saltConcs, inhibitorConcs, customBeta = [0.]*len(salts), [0.]*len(inhibitors), None
+
+    with st.container(key="row1"):
+        gasColumn, saltColumn, organicColumn = st.columns([1.05, 1.05, 1])
+        with gasColumn:
+            heading("1. Gas composition")
+            basis = st.radio("Basis", ["Mole fraction", "Mass fraction"], horizontal=True, label_visibility="collapsed")
+            fractions = grid(compounds, list(range(len(compounds))) + [None, None], "gas", default=[1.] + [0.]*(len(compounds)-1))
+            total = sum(fractions)
+            moleFractions = None
+            if total > 0:
+                moleFractions = [float(v) for v in (fractions if basis == "Mole fraction" else simFunctions.massToMolFrac(compounds, fractions))]
+                moleFractions = [v/sum(moleFractions) for v in moleFractions]
+                note = f"Sum: {total:.4g}" + ("" if abs(total-1) < 5E-5 else ", normalized to 1")
+                if basis == "Mass fraction":
+                    note += ".<br>Mole fractions: " + ", ".join(f"{pretty(c)} {x:.4f}" for c, x in zip(compounds, moleFractions) if x > 0)
+                small(note)
+        with saltColumn:
+            if equilibriumTask:
+                heading("2. Salt concentration")
+                small("wt% based on water amount. Each salt is limited to its solubility in solution.")
+                #Rows by cation (Na, K, Ca, Zn, Mg, NH4); columns chloride, bromide, formate
+                order = ["NaCl", "NaBr", "NaHCOO", "KCl", "KBr", "KHCOO", "CaCl2", "CaBr2", None, "ZnCl2", "ZnBr2", None, "MgCl2", "NH4Cl", None]
+                saltConcs = grid(salts, [None if s is None else salts.index(s) for s in order], "salt")
             else:
-                massFractions = []
-                compDf = pd.DataFrame([])
-                compDf = pd.concat([compDf, pd.DataFrame([{'Component': componentList[0], 'Mass Fraction': 1.}])], ignore_index=True)
-                for i in range(len(componentList)-1):
-                    compDf = pd.concat([compDf, pd.DataFrame([{'Component': componentList[i+1], 'Mass Fraction': 0.}])], ignore_index=True)
+                heading("2. Temperatures")
+                small("The fresh-water equilibrium temperature, and the temperature you want hydrates to form at instead.")
+                tempUnitSlot = st.container()
+        with organicColumn:
+            if equilibriumTask:
+                heading("3. Organic inhibitor concentration")
+                small("wt% based on the salt aqueous solution. Maximum concentration shown with each name.")
+                inhibitorConcs = grid(inhibitors, list(range(len(inhibitors))), "org", limits=maxConcs)
+            heading(("4" if equilibriumTask else "3") + ". Value for <i>β</i><sub>gas</sub>")
+            c1, c2 = st.columns(2)
+            with c1:
+                betaChoice = st.selectbox("Option", ["Typical", "Custom"])
+            with c2:
+                if betaChoice.startswith("Custom"):
+                    customBeta = st.number_input("βgas (1/K)", min_value=0., value=core.typicalBetaGas["I"], step=None, format="%g")
+                else:
+                    st.text_input("βgas (1/K)", "sI or sII value", disabled=True)
+            small(f"Typical values: sI {core.typicalBetaGas['I']:g}, sII {core.typicalBetaGas['II']:g}. The structure is the one the model predicts.")
+            if equilibriumTask:
+                st.button("Set all concentrations to zero", on_click=clearConcentrations)
 
-                inputCompDf = st.data_editor(compDf, hide_index=True, column_config={
-                    "Component": st.column_config.TextColumn("Component", disabled=True),
-                    "Mass Fraction": st.column_config.NumberColumn("Mass Fraction"),
-                })
-
-                massFracInput = inputCompDf['Mass Fraction'].tolist()
-
-                for i in range(len(componentList)):
-                    components.append(i + 1)
-                    massFractions.append(round(massFracInput[i],4))
-
-        c21, c22 = st.columns(2)
-
-        with c21:
-            normalizeFracs = st.toggle("Normalize Mole Fractions", False)
-
-        with c2:
-            if massFraction == True:
-                moleFractions = simFunctions.massToMolFrac(compounds, massFractions)
-
-                normDf = pd.DataFrame([])
-                for i in range(len(componentList)):
-                    normDf = pd.concat([normDf, pd.DataFrame([{'Component': componentList[i], 'Mole Fraction': moleFractions[i]}])], ignore_index=True)
-
-                inputCompDf = st.dataframe(normDf, hide_index=True)
-
-        with c3:
-            if normalizeFracs == True:
-                nonNormalSum = sum(moleFractions)
-
-                for i in range(len(moleFractions)):
-                    try:
-                        moleFractions[i]/=nonNormalSum
-                    except:
-                        pass
-
-                normDf = pd.DataFrame([])
-                for i in range(len(componentList)):
-                    normDf = pd.concat([normDf, pd.DataFrame([{'Component': componentList[i], 'Normalized Mole Frac.': moleFractions[i]}])], ignore_index=True)
-
-                inputCompDf = st.dataframe(normDf, hide_index=True)
-
-        nonZeroFracs = numpy.nonzero(numpy.nan_to_num(moleFractions, nan=0))[0]
-        moleFractions = [element for index, element in enumerate(moleFractions) if index in nonZeroFracs]
-        components = [element for index, element in enumerate(components) if index in nonZeroFracs]
-
-        with c22:
-            st.text("Sum of Mole Fractions: " + str(round(sum(moleFractions),4)))
-
-        if sum(moleFractions) == 1:
-            confirmSumFrac = True
-        else:
-            confirmSumFrac = False
-
-    inhibitorConcs = []
-    saltConcs = []
-    #Inhibitor Concentration input Tables
-    salts, inhibitors = simFunctions.getInhibitors()
-
-    saltConcs = numpy.zeros(len(salts))
-    inhibitorConcs = numpy.zeros(len(inhibitors))
-
-    notFreshWater = st.toggle("Add Thermodynamic Inhbitors?", False)
-
-    if notFreshWater:
-        c1, c2 = st.columns(2, gap="medium")
-        with c1:
-            st.caption("Input Salt Concentration (wt%) based on water amount")
-            saltConcDf = pd.DataFrame([])
-            for i in range(len(salts)):
-                saltConcDf = pd.concat([saltConcDf, pd.DataFrame([{'Salt': salts[i], 'Wt. %': 0.}])], ignore_index=True)
-            inputSaltDf = st.data_editor(saltConcDf, height=38+35*len(salts), hide_index=True, column_config={
-                "Salt": st.column_config.TextColumn("Salt", disabled=True),
-                "Wt. %": st.column_config.NumberColumn("Wt. %"),
-            })
-            saltConcs = inputSaltDf['Wt. %'].tolist()
-
-        with c2:
-            st.caption("Organic Inhibitor Concentration (wt%) based on salt aqueous solutions")
-            inhibitorConcDf = pd.DataFrame([])
-            for i in range(len(inhibitors)):
-                inhibitorConcDf = pd.concat([inhibitorConcDf, pd.DataFrame([{'Inhibitor': inhibitors[i], 'Wt. %': 0., 'Max. Conc.': core.inhibitorData[i][5]}])], ignore_index=True)
-            inputInhibitorDf = st.data_editor(inhibitorConcDf, hide_index=True, column_config={
-                "Inhibitor": st.column_config.TextColumn("Inhibitor", disabled=True),
-                "Wt. %": st.column_config.NumberColumn("Wt. %"),
-                "Max. Conc.": st.column_config.TextColumn("Max. Conc.", disabled=True)
-            })
-        inhibitorConcs = inputInhibitorDf['Wt. %'].tolist()
-
-    c1, c2, c3 = st.columns(3)
-    with c1:
-        tempUnit = st.radio("Temperature Unit", ["K", "°C", "°F"], horizontal=True)
-    with c2:
-        pressureUnit = st.radio("Pressure Unit", ["MPa", "bar", "psia"], horizontal=True, index=0)
-    with c3:
-        definedVariable = st.radio("Defined Variable", ["T", "P"], horizontal=True)
-    pressureScale = "Standard" #st.radio("Pressure Scale", ["Standard", "Logarithmic"], horizontal=True)
-
-    #If no input file given, take inputs from user through UI
-    if csvGuesses == None:
-        calculateRange = st.toggle('Calculation Range', True)
-        userGuess = False
-        if calculateRange == True:
-            if definedVariable == "T":
-                c1, c2 = st.columns(2)
+    upload = None
+    if equilibriumTask:
+        with st.container(key="row2"):
+            unitColumn, pointColumn = st.columns([1.05, 2.05])
+            with unitColumn:
+                heading("5. Units")
+                tempUnit = st.radio("Temperature", ["K", "°C", "°F"], horizontal=True, index=1)
+                pressureUnit = st.radio("Pressure", ["MPa", "bar", "psia"], horizontal=True, index=1)
+            with pointColumn:
+                heading("6. Points to calculate")
+                with st.container(key="modes"):
+                    c1, c2 = st.columns(2)
                 with c1:
-                    minTemp = float(st.text_input('Minimum Temperature ('+tempUnit+')', round(simFunctions.tempConversion(tempUnit, 262.4, False), 1)))
+                    pointMode = st.radio("Points", ["Range", "Single point", "From file"], horizontal=True)
                 with c2:
-                    maxTemp = float(st.text_input('Maximum Temperature ('+tempUnit+')', round(simFunctions.tempConversion(tempUnit, 283.8, False), 1)))
-                noPoints = st.number_input('Number of Points', 1, None, 8, 1)
-                T = numpy.arange(minTemp, maxTemp+(maxTemp-minTemp)/noPoints, (maxTemp-minTemp)/(noPoints-1))
-
-                components = [components for i in range(len(T))]
-                moleFractions = [moleFractions for i in range(len(T))]
-
-                P = [0 for i in range(len(T))]
-                for i in range(len(T)):
-                    T[i] = simFunctions.tempConversion(tempUnit, T[i], True)
-                    P[i] = core.guessPressure(core.getComponentData(components[i]), moleFractions[i], T[i])/1E6
-
-            else:
-                c1, c2 = st.columns(2)
-                with c1:
-                    minPressure = float(st.text_input('Minimum Pressure ('+pressureUnit+')', round(simFunctions.pressureConversion(pressureUnit, 1.798, False),3)))
-                with c2:
-                    maxPressure = float(st.text_input('Maximum Pressure ('+pressureUnit+')', round(simFunctions.pressureConversion(pressureUnit, 7.41, False),3)))
-                noPoints = st.number_input('Number of Points', 1, None, 8, 1)
-                P = numpy.arange(maxPressure, minPressure-(maxPressure-minPressure)/noPoints, -1*(maxPressure-minPressure)/(noPoints-1))
-
-                components = [components for i in range(len(P))]
-                moleFractions = [moleFractions for i in range(len(P))]
-
-                T = [None for i in range(len(P))]
-                for i in range(len(P)):
-                    P[i] = simFunctions.pressureConversion(pressureUnit, P[i], True)
-
-        else:
-            noPoints = 1
-
-            T = simFunctions.tempConversion(tempUnit, float(st.text_input('Temperature ('+tempUnit+')', round(simFunctions.tempConversion(tempUnit, 278.1, False),1))), True)
-
-            if confirmSumFrac != True:
-                st.markdown(f":red[Sum of component fractions in row " + str(i+1)+ " do not equal 1")
-                st.reset()
-            T = simFunctions.tempConversion(tempUnit, T, False)
-            T = [T-0.5, T, T+0.5]
-            P = [None, None, None]         
-
+                    given = st.radio("Given", ["Temperature", "Pressure"], horizontal=True)
+                definedVariable = given[0]
+                if pointMode == "Range":
+                    c1, c2, c3 = st.columns(3)
+                    with c1:
+                        rangeLow = siInput(definedVariable + "min", "Minimum")
+                    with c2:
+                        rangeHigh = siInput(definedVariable + "max", "Maximum")
+                    with c3:
+                        noPoints = int(st.number_input("Number of points", 2, 200, 25, 1))
+                elif pointMode == "Single point":
+                    c1, c2 = st.columns(2)
+                    with c1:
+                        single = siInput(definedVariable, given)
+                else:
+                    upload = st.file_uploader("CSV or Excel file with a header row", ["csv", "xlsx"])
+                    small("One row per point: temperature, pressure, and optionally the mole fraction of each gas. If both temperature and pressure are filled in, they are plotted as data and compared with the model.")
+                    with open("Input Template.csv", "rb") as f:
+                        st.download_button("Download file template", f.read(), file_name="Input Template.csv", mime="text/csv")
     else:
-        guessFile = numpy.genfromtxt(csvGuesses, delimiter=',', skip_header=1)
-        if definedVariable == "T":
-            T = guessFile[:,0]
-            noPoints = len(T)
-        else:
-            P = guessFile[:,1]
-            noPoints = len(P)
-        if noPoints > 1:
-            calculateRange = True
-        else:
-            calculateRange = False
-        if manualComp == False:
-            for i in range(noPoints):
-                pointComponents = []
-                pointMoleFractions = []
-                for j in range(len(IDs)):
-                    if guessFile[:,2+j][i] != 0 and numpy.isnan(guessFile[:,2+j][i]) == False:
-                        pointComponents.append(j+1)
-                        pointMoleFractions.append(guessFile[:,2+j][i])
-                components += [pointComponents]
-                moleFractions += [pointMoleFractions]
-                if any(item is not None for item in components[i]):
-                    pass
-                else:
-                    components[i] = components[i-1]
-                if any(item is not None for item in moleFractions[i]):
-                    pass
-                else:
-                    moleFractions[i] = moleFractions[i-1]
-            for i in range(len(components)):
-                if round(sum(moleFractions[i]),4) == 1:
-                    confirmSumFrac = True
-                else:
-                    st.markdown(f":red[Sum of component fractions in row " + str(i+1)+ " do not equal 1")
-                    confirmSumFrac = False
-        else:
-            components = [components for i in range(noPoints)]
-            moleFractions = [moleFractions for i in range(noPoints)]
+        pressureUnit = "bar"
+        with tempUnitSlot:
+            tempUnit = st.radio("Temperature unit", ["K", "°C", "°F"], horizontal=True, index=1)
+            c1, c2 = st.columns(2)
+            with c1:
+                Tfresh = siInput("Tfresh", "Fresh water")
+            with c2:
+                Twanted = siInput("Twanted", "With inhibitor")
 
-        if definedVariable == "T":
-            P = guessFile[:,1]
-            if userGuess != True:
-                P = [0 for i in range(noPoints)]
-                for i in range(noPoints):
-                    P[i] = core.guessPressure(core.getComponentData(components[i]), moleFractions[i], T[i])/1E6
-            else:
-                for i in range(noPoints):
-                    if P[i] is None or math.isnan(P[i]):
-                        st.markdown(f":red[Guess pressure(s) missing, turn off manual guessing if this is intentional]")
-                        break
-                    if T[i] is None or math.isnan(T[i]):
-                        st.markdown(f":red[Temperature(s) missing, change defined variable if this is intentional]")
-                        break
-                
-        else:
-            T = guessFile[:,0]
-            if userGuess != True:
-                T = [0 for i in range(noPoints)]
-                for i in range(noPoints):
-                    T[i] = simFunctions.guessTemp(components[i], moleFractions[i], P[i]*1E6)
-            else:
-                for i in range(noPoints):
-                    if T[i] is None or math.isnan(T[i]):
-                        st.markdown(f":red[Guess temperature(s) missing, turn off manual guessing if this is intentional]")
-                        break
-                    if P[i] is None or math.isnan(P[i]):
-                        st.markdown(f":red[Pressure(s) missing, change defined variable if this is intentional]")
-                        break
+inhibited = (saltConcs, inhibitorConcs, customBeta)
+hasInhibitor = sum(saltConcs) + sum(inhibitorConcs) > 0
 
-    calculated = False
-    col1,col2,col3 = st.columns(3)
-    with col1:
-        TDecimals = st.number_input("Decimal Points in Temperature", value=1, min_value = 0)
-    with col2:
-        PDecimals = st.number_input("Decimal Points in Pressure", value=2, min_value = 0)
 
-    if st.button("Calculate"):
-        if confirmSumFrac == True and simFunctions.checkMaxConc(inhibitorConcs) == "" and sum(inhibitorConcs)+sum(saltConcs) < 100:
-            startTime = time.time()
-            eqPressure = [0 for i in range(len(T))]
-            eqTemperature = [0 for i in range(len(P))]
+# ---------------------------------------------------------------- input file
 
-            simResult = [[] for i in range(len(T))]
-            eqStructure = [0 for i in range(len(T))]
-            eqFractions = [0 for i in range(len(T))]
-            TInhibited = [0 for i in range(len(T))]
-            hydrationNumber = [0 for i in range(len(T))]
-            hydrateDensity = [0 for i in range(len(T))]
-            eqPhase = [0 for i in range(len(T))]
-            if calculateRange == True:
-                progressBar = st.progress(0, str(0) + "/" + str(len(T)))
-                for i in range(len(T)):
-                    simResult[i] =  equilibrium(definedVariable, components[i], moleFractions[i], T[i], P[i]*1E6)
-                    eqTemperature[i] = simResult[i][0]
-                    eqPressure[i] = simResult[i][1]
-                    eqStructure[i] = simResult[i][2]
-                    eqFractions[i] = [[round(float(simResult[i][3][0][j]), 4) for j in range(len(simResult[i][3][0]))], [round(float(simResult[i][3][1][j]), 4) for j in range(len(simResult[i][3][1]))]]
-                    hydrationNumber[i] = simResult[i][4]
-                    hydrateDensity[i] = simResult[i][5]
-                    eqPhase[i] = simResult[i][6]
-                    freezingPoint = simResult[i][7]
-                    with progressBar:
-                        st.progress((i+1)/len(T), str(i+1) + "/" + str(len(T)))
-            
-                betaGas = core.betaGas(eqTemperature, eqPressure)
-                eqFractions = numpy.array(eqFractions)
-
-                for i in range(len(T)):
-                    eqPressure[i] = eqPressure[i]/1E6
-
-                fig, ax = plt.subplots()
-                              
-                P = eqPressure
-                T = eqTemperature
-
-                for i in range(len(T)):
-                    if sum(inhibitorConcs) + sum(saltConcs) != 0:
-                        if T[i] >= 273.15:
-                            TInhibited[i] = round(core.HuLeeSum(T[i], saltConcs, inhibitorConcs, betaGas, freezingPoint), TDecimals)
-                        else:
-                            TInhibited[i] = None
-                    else:
-                        TInhibited[i] = round(T[i], TDecimals)
-                    T[i] = simFunctions.tempConversion(tempUnit, T[i], False)
-                    P[i] = simFunctions.pressureConversion(pressureUnit, P[i], False)
-                    if TInhibited[i] != None:
-                        TInhibited[i] = round(simFunctions.tempConversion(tempUnit, TInhibited[i], False), TDecimals)
-
-                plt.plot(T, P, '-', label='Fresh Water')
-
-                if sum(inhibitorConcs) + sum(saltConcs) != 0:
-                    if definedVariable == "T":
-                        plt.plot([val for val, condition in zip(TInhibited, TInhibited) if condition is not None], [val for val, condition in zip(eqPressure, TInhibited) if condition is not None], '--', label='Inhibited System')
-                    elif definedVariable == "P":
-                        plt.plot([val for val, condition in zip(TInhibited, TInhibited) if condition is not None], [val for val, condition in zip(P, TInhibited) if condition is not None], '--', label='Inhibited System')
-                    plt.legend()
-                if pressureScale == "Logarithmic":
-                    plt.yscale("log")
-                plt.xlabel("Temperature ("+tempUnit+")", fontsize = 14)
-                plt.ylabel("Pressure ("+pressureUnit+")", fontsize = 14)
-                plt.xticks(fontsize = 14)
-                plt.yticks(fontsize = 14)
-
-                plt.text(0.95, 0.05, "P2F Lab", transform=ax.transAxes, fontsize=10, color='gray', alpha=0.8, ha='right', va='bottom', fontweight='bold')
-                
-                plt.tick_params(axis='both', which='both', direction='in')
-                st.pyplot(fig)
-                for i in range(len(T)):
-                    if definedVariable == "T":
-                        eqPressure[i] = round(eqPressure[i], PDecimals)
-                    if definedVariable == "P":
-                        eqTemperature[i] = round(eqTemperature[i], TDecimals)
-            else:
-                if definedVariable == "T":
-                    simResults = [equilibrium("T", components, moleFractions, T=T[0], P=None),
-                        equilibrium("T", components, moleFractions, T=T[1], P=None),
-                        equilibrium("T", components, moleFractions, T=T[2], P=None)]
-                else:
-                    P = simFunctions.pressureConversion(pressureUnit, float(st.text_input('Pressure ('+pressureUnit+')', round(simFunctions.pressureConversion(pressureUnit, 4.429, False),1))), True)*1E6
-                    Plist = [P*.99, P, P*1.01]
-
-                    simResults = [equilibrium("P", components, moleFractions, T=None, P=Plist[0]),
-                        equilibrium("P", components, moleFractions, T=None, P=Plist[1]),
-                        equilibrium("P", components, moleFractions, T=None, P=Plist[2])]
-
-                T = [simResults[0][0], simResults[1][0], simResults[2][0]]
-                P = [simResults[0][1], simResults[1][1], simResults[2][1]]
-
-                betaGas = core.betaGas(T, P)
-
-                T = [T[1]]
-                P = [P[1]]
-                simResults = [simResults[1]]
-                freezingPoint = simResult[0][7]
-
-                for i in range(len(T)):
-                    if sum(inhibitorConcs) + sum(saltConcs) != 0:
-                        TInhibited[i] = round(core.HuLeeSum(eqTemperature[0], saltConcs, inhibitorConcs, betaGas, freezingPoint), TDecimals)
-                    else:
-                        TInhibited[i] = eqTemperature[0]
-                    if definedVariable == "T":
-                        T[i] = round(simFunctions.tempConversion(tempUnit, T[i], False), TDecimals)
-                    else:
-                        T[i] = round(simFunctions.tempConversion(tempUnit, T[i][0], False), TDecimals)
-                        eqTemperature[i] = simFunctions.tempConversion(tempUnit, eqTemperature[i], False)
-                        eqTemperature[i] = round(eqTemperature[i], TDecimals)
-                    if TInhibited[i] != None:
-                        TInhibited[i] = round(simFunctions.tempConversion(tempUnit, TInhibited[i], False), TDecimals)
-                    
-                    eqPressure[i] = simFunctions.pressureConversion(pressureUnit, eqPressure[i], False)
-                    eqPressure[i] = round(eqPressure[i], PDecimals) 
-
-            endTime = time.time()
-            st.text("Time to Complete Calculation: " + str(round(endTime-startTime, 3)) + " seconds")
-            if len(T) > 1:
-                st.text("per Data Point: " + str(round((endTime-startTime)/noPoints, 3)) + " seconds")
-            calculated = True
-        else:
-            try:
-                if sum(moleFractions[0]) != 1:
-                    st.markdown(f":red[Sum of Mole Fractions is Not 1]")
-            except:
-                if sum(moleFractions) != 1:
-                    st.markdown(f":red[Sum of Mole Fractions is Not 1]")
-            if simFunctions.checkMaxConc(inhibitorConcs) != "":
-                st.markdown(f":red[" + "Inhibitor(s) " + simFunctions.checkMaxConc(inhibitorConcs) + " Exceed(s) Maximum Concentration" + "]")
-            if sum(inhibitorConcs)+sum(saltConcs) >= 100:
-                st.markdown(f":red[Weight Percent of Inhibitors and Salts Exceeds 100%]")
-    if calculated == True:
-        if definedVariable == "T":
-            P = eqPressure
-            T = [round(val, TDecimals) for val in T]
-        elif definedVariable == "P":
-            T = eqTemperature
-            P = [round(val, PDecimals) for val in P]
-
-        if sum(inhibitorConcs) + sum(saltConcs) != 0:
-            displayData = pd.DataFrame({'Temperature ('+tempUnit+')': T, 'Inhibited T ('+tempUnit+')': TInhibited, 'Pressure ('+pressureUnit+')': P, 'Eq. Structure': eqStructure}, [i for i in range(len(T))])
-            data = pd.DataFrame(simFunctions.generateOutput(compounds, components, moleFractions, salts, saltConcs, inhibitors, inhibitorConcs, T, TInhibited, P, simResult, IDs, tempUnit, pressureUnit))
-        else:
-            displayData = pd.DataFrame({'Temperature ('+tempUnit+')': T, 'Pressure ('+pressureUnit+')': P, 'Eq. Structure': eqStructure}, [i for i in range(len(T))])
-            data = pd.DataFrame(simFunctions.generateOutput(compounds, components, moleFractions, salts, saltConcs, inhibitors, inhibitorConcs, T, TInhibited, P, simResult, IDs, tempUnit, pressureUnit))
-        st.dataframe(displayData, hide_index = True)
-        c1, c2 = st.columns(2)
-        with c1:
-            st.download_button("Save Full Dataset", data=data.to_csv(index=False, header=False).encode('utf-8-sig'), file_name='data.csv', mime='text/csv')
-        with c2:
-            img = io.BytesIO()
-            plt.savefig(img, format='png')
-            downloadButton = st.download_button(label="Save Plot", data=img, file_name="Plot.png", mime="image/png")
-        st.text("Full dataset includes temperature, inhibited temperature, pressure, structure, small and large cage occupancy, hydration number, hydrate density, and phase for each point")
-
-        st.caption('NOTE: After selecting "Full Data Download" or "Download Plot", the page will appear to reset. If no changes are made to system parameters, just select "Calculate" again, and you can select other options as desired.')
-
-    st.text("To reset this application, please refresh your page (F5 on Windows or Command+R on Mac)")
-
-elif programType == "Minimum Concentration Calculation":
-    tempUnit = st.radio("Temperature Unit", ["K", "°C", "°F"], horizontal=True)
-    T = float(st.text_input("Fresh Water Equilibrium Temperature ("+tempUnit+"): ", value=round(simFunctions.tempConversion(tempUnit, 280, False),1)))
-    T = [T+0.5, T, T-0.5]
-    TDesired = float(st.text_input("Desired Inhibited Equilibrium Temperature ("+tempUnit+"): ", value=round(simFunctions.tempConversion(tempUnit, 275, False),1)))
-
-    components = []
-    moleFractions = []
-
-    #Mole Fraction Input Table
-    massFraction = st.toggle("Input Mass Fractions", False)
-    c1, c2, c3 = st.columns([1, 0.9, 1.1], gap="small")
-    with c1:
-        if massFraction == False:
-            compDf = pd.DataFrame([])
-            compDf = pd.concat([compDf, pd.DataFrame([{'Component': componentList[0], 'Mole Fraction': 1.}])], ignore_index=True)
-            for i in range(len(componentList)-1):
-                compDf = pd.concat([compDf, pd.DataFrame([{'Component': componentList[i+1], 'Mole Fraction': 0.}])], ignore_index=True)
-
-            inputCompDf = st.data_editor(compDf, hide_index=True, column_config={
-                "Component": st.column_config.TextColumn("Component", disabled=True),
-                "Mole Fraction": st.column_config.NumberColumn("Mole Fraction"),
-            })
-
-            moleFracInput = inputCompDf['Mole Fraction'].tolist()
-
-            for i in range(len(componentList)):
-                components.append(i + 1)
-                moleFractions.append(round(moleFracInput[i],4))
-        else:
-            massFractions = []
-            compDf = pd.DataFrame([])
-            compDf = pd.concat([compDf, pd.DataFrame([{'Component': componentList[0], 'Mass Fraction': 1.}])], ignore_index=True)
-            for i in range(len(componentList)-1):
-                compDf = pd.concat([compDf, pd.DataFrame([{'Component': componentList[i+1], 'Mass Fraction': 0.}])], ignore_index=True)
-
-            inputCompDf = st.data_editor(compDf, hide_index=True, column_config={
-                "Component": st.column_config.TextColumn("Component", disabled=True),
-                "Mass Fraction": st.column_config.NumberColumn("Mass Fraction"),
-            })
-
-            massFracInput = inputCompDf['Mass Fraction'].tolist()
-
-            for i in range(len(componentList)):
-                components.append(i + 1)
-                massFractions.append(round(massFracInput[i],4))
-
-    normalizeFracs = st.toggle("Normalize Mole Fractions", False)
-
-    with c2:
-        if massFraction == True:
-            moleFractions = simFunctions.massToMolFrac(compounds, massFractions)
-
-            normDf = pd.DataFrame([])
-            for i in range(len(componentList)):
-                normDf = pd.concat([normDf, pd.DataFrame([{'Component': componentList[i], 'Mole Fraction': moleFractions[i]}])], ignore_index=True)
-
-            inputCompDf = st.dataframe(normDf, hide_index=True)
-
-    with c3:
-        if normalizeFracs == True:
-            nonNormalSum = sum(moleFractions)
-
-            for i in range(len(moleFractions)):
-                moleFractions[i]/=nonNormalSum
-
-            normDf = pd.DataFrame([])
-            for i in range(len(componentList)):
-                normDf = pd.concat([normDf, pd.DataFrame([{'Component': componentList[i], 'Normalized Mole Frac.': moleFractions[i]}])], ignore_index=True)
-
-            inputCompDf = st.dataframe(normDf, hide_index=True)
-
-    nonZeroFracs = numpy.nonzero(moleFractions)[0]
-    moleFractions = [element for index, element in enumerate(moleFractions) if index in nonZeroFracs]
-    components = [element for index, element in enumerate(components) if index in nonZeroFracs]
-
-    if sum(moleFractions) == 1:
-        confirmSumFrac = True
+def readUpload(file):
+    """Returns (rows, comparable). rows holds T (K), P (Pa), either may be NaN, and x (mole fractions or None)."""
+    if file.name.lower().endswith(".xlsx"):
+        book = pd.ExcelFile(file)
+        sheet = st.selectbox("Sheet", book.sheet_names) if len(book.sheet_names) > 1 else book.sheet_names[0]
+        table = book.parse(sheet)
     else:
-        confirmSumFrac = False
+        table = pd.read_csv(file, encoding="utf-8-sig")
+    table.columns = [str(c).strip() for c in table.columns]
+    if table.shape[1] == 0 or table.empty:
+        raise ValueError("The file has no rows of data.")
 
-    #hydrateType = st.radio("Hydrate Type", ["Pure Methane", "Pure Ethane", "Pure CO2", "Generic Structure I", "Propane", "Generic Structure II"], horizontal=False)
-    #betaGas = [9.120E-4, 8.165E-4, 9.186E-4, 9.432E-4, 1.058E-3, 8.755E-4][["Pure Methane", "Pure Ethane", "Pure CO2", "Generic Structure I", "Propane", "Generic Structure II"].index(hydrateType)]
-    inhibitorType = st.radio("Inhibitor Type", ["Salt", "Organic Inhibitor"], horizontal=True)
-    if inhibitorType == "Organic Inhibitor":
-        salts, inhibitors = simFunctions.getInhibitors()
-        inhibitorList = []
-        for i in range(len(inhibitors)):
-            inhibitorList.append(str(inhibitors[i]))
-        inhibitor = st.selectbox('Organic Inhibitor', inhibitorList)
-        inhibitor = inhibitorList.index(inhibitor)
-        salt = None
+    def guess(names):
+        matches = [c for c in table.columns if re.split(r"[\s(\[,_]", c.lower())[0] in names]
+        return matches[0] if matches else None
+    choices = ["(none)"] + list(table.columns)
+    found = {"T": guess(("t", "temp", "temp.", "temperature")), "P": guess(("p", "pres", "pres.", "press", "pressure"))}
+
+    def unitOf(column, units, fallback):
+        #Unit in the header, such as "T (K)" or "P [bar]"
+        inside = re.search(r"[(\[]\s*°?\s*([A-Za-z]+)\s*[)\]]", column or "")
+        return units.get(inside.group(1).lower(), fallback) if inside else fallback
+    tUnits, pUnits = ["K", "°C", "°F"], ["MPa", "bar", "psia"]
+    c = st.columns(4)
+    with c[0]:
+        tColumn = st.selectbox("Temperature column", choices, index=choices.index(found["T"]) if found["T"] else 0)
+    with c[1]:
+        tU = st.selectbox("Unit", tUnits, index=tUnits.index(unitOf(tColumn, {"k": "K", "c": "°C", "f": "°F"}, tempUnit)), key="fileTUnit" + tColumn)
+    with c[2]:
+        pColumn = st.selectbox("Pressure column", choices, index=choices.index(found["P"]) if found["P"] else 0)
+    with c[3]:
+        pU = st.selectbox("Unit", pUnits, index=pUnits.index(unitOf(pColumn, {"mpa": "MPa", "bar": "bar", "bara": "bar", "psia": "psia", "psi": "psia"}, pressureUnit)), key="filePUnit" + pColumn)
+
+    blank = pd.Series(math.nan, index=table.index)
+    T = blank if tColumn == "(none)" else pd.to_numeric(table[tColumn], errors="coerce")
+    P = blank if pColumn == "(none)" else pd.to_numeric(table[pColumn], errors="coerce")
+    gasColumns = {i: name for i, name in enumerate(compounds) if name in table.columns}
+    rows, previous = [], None
+    for index in table.index:
+        x = None
+        if gasColumns:
+            values = pd.to_numeric(table.loc[index, list(gasColumns.values())], errors="coerce").fillna(0).clip(lower=0)
+            if values.sum() > 0:
+                x = [0.]*len(compounds)
+                for i, name in gasColumns.items():
+                    x[i] = float(values[name]/values.sum())
+        x = previous = x or previous #a row without a composition repeats the one above it
+        t = simFunctions.tempConversion(tU, float(T[index]), True)
+        p = simFunctions.pressureConversion(pU, float(P[index]), True)*1E6
+        if math.isfinite(t) or math.isfinite(p):
+            rows.append({"T": t, "P": p if p > 0 else math.nan, "x": x})
+    return rows
+
+
+# ---------------------------------------------------------------- table and plot
+
+def cell(value, decimals):
+    return "–" if value is None or not math.isfinite(value) else f"{value:.{decimals}f}"
+
+def pressureText(P):
+    if P is None or not math.isfinite(P):
+        return "–"
+    value = P_out(P)
+    return f"{value:.0f}" if value >= 1000 else f"{value:.4g}" if value < 1 else f"{value:.2f}"
+
+def resultTable(points, data=None):
+    head = ["#", f"Fresh <i>T</i> ({tempUnit})", f"<i>P</i> ({pressureUnit})"]
+    if hasInhibitor:
+        head += [f"Inhibited <i>T</i> ({tempUnit})", "Δ<i>T</i>"]
+    head += ["Structure", "Phases"]
+    if data:
+        head += [f"Data <i>T</i> ({tempUnit})", f"Data <i>P</i> ({pressureUnit})", "<i>T</i> model − data"]
+    scale = 1.8 if tempUnit == "°F" else 1.
+    body = ""
+    for i, p in enumerate(points):
+        ok = p["structure"] is not None
+        row = [str(i+1), cell(T_out(p["T"]), 2), pressureText(p["P"])]
+        if hasInhibitor:
+            row += [cell(T_out(p["Tinh"]), 2), cell((p["T"]-p["Tinh"])*scale, 2)] if ok else ["–", "–"]
+        row += ["s" + p["structure"], p["phase"]] if ok else ["–", "no solution"]
+        if data:
+            d = data[i]
+            row += [cell(T_out(d["T"]), 2), pressureText(d["P"]), cell(None if d["dT"] is None else d["dT"]*scale, 2)]
+        body += "<tr>" + "".join(f"<td>{c}</td>" for c in row) + "</tr>"
+    st.markdown('<div class="tbl"><table><thead><tr>' + "".join(f"<th>{h}</th>" for h in head) + f"</tr></thead><tbody>{body}</tbody></table></div>", unsafe_allow_html=True)
+
+def plot(line, points, data=None):
+    solved = [p for p in points if p["structure"] is not None]
+    fig = go.Figure()
+    hover = "%{x:.2f} " + tempUnit + "<br>%{y:.4g} " + pressureUnit + "<extra>%{fullData.name}</extra>"
+    if line and hasInhibitor:
+        xs = [T_out(p["T"]) for p in line] + [T_out(p["Tinh"]) for p in reversed(line)]
+        ys = [P_out(p["P"]) for p in line] + [P_out(p["P"]) for p in reversed(line)]
+        fig.add_scatter(x=xs, y=ys, fill="toself", fillcolor="rgba(193,18,31,.1)", line={"width": 0}, mode="lines", hoverinfo="skip")
+    for key, name, colour in [("T", "Fresh water", BLUE)] + ([("Tinh", "Inhibited system", RED)] if hasInhibitor else []):
+        if line:
+            fig.add_scatter(x=[T_out(p[key]) for p in line], y=[P_out(p["P"]) for p in line], mode="lines", name=name, line={"color": colour, "width": 2.25}, hoverinfo="skip")
+        fig.add_scatter(x=[T_out(p[key]) for p in solved], y=[P_out(p["P"]) for p in solved], mode="markers", name=name,
+                        marker={"color": colour, "size": 10 if len(solved) == 1 else 5.5}, hovertemplate=hover)
+    if data:
+        both = [d for d in data if math.isfinite(d["T"]) and math.isfinite(d["P"])]
+        if both:
+            fig.add_scatter(x=[T_out(d["T"]) for d in both], y=[P_out(d["P"]) for d in both], mode="markers", name="Data from file",
+                            marker={"color": "#fff", "size": 9, "line": {"color": INK, "width": 1.5}}, hovertemplate=hover)
+    axis = {"gridcolor": LINE, "linecolor": LINE, "zeroline": False, "tickfont": {"size": 13, "color": MUTE}, "title_font": {"size": 13, "color": MUTE}, "automargin": True}
+    fig.update_xaxes(title=f"Temperature ({tempUnit})", **axis)
+    shown = [y for trace in fig.data for y in trace.y or [] if y and y > 0]
+    ticks = [k*10.**e for e in range(-5, 7) for k in (1, 2, 5) if shown and min(shown)/2.5 <= k*10.**e <= max(shown)*2.5]
+    fig.update_yaxes(title=f"Pressure ({pressureUnit})", type="log", tickvals=ticks, ticktext=[f"{t:g}" for t in ticks], **axis)
+    fig.update_layout(height=520, margin={"l": 58, "r": 14, "t": 34, "b": 44}, showlegend=False, plot_bgcolor="#fff", paper_bgcolor="#fff",
+                      font={"family": "Inter, Arial, sans-serif"},
+                      annotations=[{"text": "P2F Lab", "xref": "paper", "yref": "paper", "x": .985, "y": .02, "showarrow": False, "font": {"size": 12, "color": "#9aa1b0"}}])
+    keys = f'<span><i style="background:{BLUE}"></i>Fresh water</span>'
+    if hasInhibitor:
+        keys += f'<span><i style="background:{RED}"></i>Inhibited system</span>'
+    if data and both:
+        keys += '<span><i class="dot"></i>Data from file</span>'
+    st.markdown(f'<div class="key">{keys}<span style="color:{MUTE}">Pressure on log scale</span></div>', unsafe_allow_html=True)
+    st.plotly_chart(fig, use_container_width=True, theme=None, config={
+        "displaylogo": False, "displayModeBar": True, "modeBarButtons": [["toImage", "resetScale2d"]],
+        "toImageButtonOptions": {"format": "png", "filename": "P2F_hydrate_curve", "scale": 3}})
+    small("Use the camera button on the plot to save it as a PNG.")
+
+def downloadData(points, sharedComposition):
+    text = io.StringIO()
+    csv.writer(text).writerows(simFunctions.generateOutput(f"{VERSION} ({VERSION_DATE})", points, compounds, sharedComposition, saltConcs, inhibitorConcs, tempUnit, pressureUnit))
+    st.download_button("Save full data set (CSV)", text.getvalue().encode("utf-8-sig"), file_name="P2F_hydrate_data.csv", mime="text/csv")
+    small("Includes cage occupancies, hydration number, hydrate density, gas storage density, phases and hydrate composition for each point.")
+
+def singleDetails(p):
+    rows = [("Hydration number", cell(p["n"], 2)), ("Hydrate density (kg/m³)", cell(p["density"], 1)), ("Gas storage density (kg/m³)", cell(p["storage"], 1))]
+    guests = [i for i, x in enumerate(p["x"]) if x > 0]
+    y = simFunctions.guestComp([p["frac"][0][i] for i in guests], [p["frac"][1][i] for i in guests], p["structure"])
+    st.markdown('<table class="coef"><tbody>' + "".join(f"<tr><td>{a}</td><td>{b}</td></tr>" for a, b in rows) + "</tbody></table>"
+                '<table class="coef"><thead><tr><th>Guest</th><th>Small cage occupancy</th><th>Large cage occupancy</th><th>Mole fraction in hydrate</th></tr></thead><tbody>'
+                + "".join(f"<tr><td>{pretty(compounds[i])}</td><td>{p['frac'][0][i]:.4f}</td><td>{p['frac'][1][i]:.4f}</td><td>{v:.4f}</td></tr>" for i, v in zip(guests, y)) + "</tbody></table>", unsafe_allow_html=True)
+
+def inputProblems():
+    problems = [f"{pretty(n)} is above its {m:g} wt% maximum" for n, c, m in zip(inhibitors, inhibitorConcs, maxConcs) if c > m]
+    if sum(core.effectiveSaltConcs(saltConcs)) >= 100 or sum(saltConcs) >= 100:
+        problems.append("The salts add up to 100 wt% or more")
+    if customBeta is not None and not customBeta > 0:
+        problems.append("Enter a positive βgas value")
+    return problems
+
+def showEquilibrium():
+    data = quadruple = None
+    if pointMode == "From file":
+        if upload is None:
+            small("Upload a file under step 6 to see its results here.")
+            return
+        try:
+            rows = readUpload(upload)
+        except Exception as e:
+            message(f"The file could not be read: {e}")
+            return
+        key = "T" if definedVariable == "T" else "P"
+        usable = [r for r in rows if math.isfinite(r[key]) and (r["x"] or moleFractions)]
+        if len(usable) < len(rows):
+            message(f"{len(rows)-len(usable)} row(s) skipped: no {given.lower()} or no gas composition.")
+        if not usable:
+            message(f"No rows to calculate. Check that the {given.lower()} column is the right one.")
+            return
+        if len(usable) > 500:
+            message("Only the first 500 rows are calculated.")
+            usable = usable[:500]
+        for r in usable:
+            r["x"] = r["x"] or moleFractions
+        points = [calculatePoint(r["x"], definedVariable, r[key], *inhibited) for r in usable]
+        shared = usable[0]["x"] if all(numpy.allclose(r["x"], usable[0]["x"], atol=1E-6) for r in usable) else None
+        low, high = min(r[key] for r in usable), max(r[key] for r in usable)
+        #A smooth curve only makes sense for one composition
+        line = curvePoints(shared, definedVariable, low, high, 40, inhibited)[1] if shared and high > low else []
+        data = [{"T": r["T"], "P": r["P"], "dT": None} for r in usable]
+        for d, r in zip(data, usable):
+            if math.isfinite(d["T"]) and math.isfinite(d["P"]):
+                atP = calculatePoint(r["x"], "P", d["P"], *inhibited)
+                if atP["structure"] is not None:
+                    d["dT"] = (atP["Tinh"] if hasInhibitor else atP["T"]) - d["T"]
+        if not any(math.isfinite(d["T"]) and math.isfinite(d["P"]) for d in data):
+            data = None
     else:
-        inhibitor = "salt"
-        salts, inhibitors = simFunctions.getInhibitors()
-        saltList = []
-        for i in range(len(salts)):
-            saltList.append(str(salts[i]))
-        salt = st.selectbox('Salt Type', saltList)
-        salt = saltList.index(salt)
-
-    if st.button("Calculate"):
-        simResults = [equilibrium("T", components, moleFractions, T=T[0], P=None),
-             equilibrium("T", components, moleFractions, T=T[1], P=None),
-             equilibrium("T", components, moleFractions, T=T[2], P=None)]
-        
-        P = [simResults[0][1], simResults[1][1], simResults[2][1]]
-
-        freezingPoints = [simResults[0][7], simResults[1][7], simResults[2][7]]
-        freezingPoint = min(freezingPoints, key=lambda x: abs(x - 273.15))
-
-        betaGas = core.betaGas(T, P)
-
-        TDesired = simFunctions.tempConversion(tempUnit, TDesired, False)
-        if inhibitor != "salt":
-            conc = simFunctions.getConcentration(T[1], TDesired, inhibitor, salt, betaGas, freezingPoint)
-            st.text("Minimum Concentration of " + str(inhibitorList[inhibitor]) + ": " + str(round(conc,1)) + "% w/w")
+        if moleFractions is None:
+            message("Enter at least one gas under step 1.")
+            return
+        shared = moleFractions
+        if pointMode == "Range":
+            low, high = rangeLow, rangeHigh
+            if definedVariable == "T" and not 150 <= min(low, high) <= max(low, high) <= 350:
+                message("Temperatures must be between 150 and 350 K (−123 and 77 °C).")
+                return
+            if definedVariable == "P" and not 1E3 <= min(low, high) <= max(low, high) <= 5E8:
+                message("Pressures must be between 0.001 and 500 MPa.")
+                return
+            if not high > low:
+                message("The maximum must be larger than the minimum.")
+                return
+            points, line, quadruple = curvePoints(shared, definedVariable, low, high, noPoints, inhibited)
         else:
-            conc = simFunctions.getConcentration(T[1], TDesired, inhibitor, salt, betaGas, freezingPoint)
-            st.text("Minimum Concentration of " + str(saltList[salt]) + ": " + str(round(conc,1)) + "% w/w")
+            if definedVariable == "T" and not 150 <= single <= 350 or definedVariable == "P" and not 1E3 <= single <= 5E8:
+                message("The value is outside the range of the model (150 to 350 K, 0.001 to 500 MPa).")
+                return
+            points = [calculatePoint(shared, definedVariable, single, *inhibited)]
+            around = (single-8, single+8) if definedVariable == "T" else (single/3, single*3)
+            line, quadruple = curvePoints(shared, definedVariable, *around, 25, inhibited)[1:]
 
-st.caption("Disclaimer: The model and predictions have been tested and verified to be accurate based on extensive comparison with available literature data. However, this web app is provided ""as is"" and ""as available"" without any warranties of any kind, either express or implied, including, but not limited to, implied warranties of use, merchantability, fitness for a particular purpose, and non-infringement.")
+    tableColumn, figureColumn = st.columns([1.15, 1] if data else [1, 1.1], gap="large")
+    unsolved = [p for p in points if p["structure"] is None]
+    with tableColumn:
+        resultTable(points, data)
+        if len(points) == 1 and not unsolved:
+            singleDetails(points[0])
+        if data:
+            dT = [abs(d["dT"]) for d in data if d["dT"] is not None]
+            if dT:
+                scale = 1.8 if tempUnit == "°F" else 1.
+                small(f"Average absolute deviation in <i>T</i> at the data pressure: <b>{sum(dT)/len(dT)*scale:.2f} {tempUnit}</b> over {len(dT)} points (largest {max(dT)*scale:.2f})"
+                      + (", inhibited curve against data." if hasInhibitor else "."))
+        downloadData(points, shared)
+    with figureColumn:
+        if unsolved:
+            text = f"{len(unsolved)} point(s) have no hydrate equilibrium."
+            if quadruple and definedVariable == "T" and any(p["T"] > quadruple[0] for p in unsolved):
+                text += f" Above {T_out(quadruple[0]):.2f} {tempUnit} the guest is a liquid and the boundary is nearly vertical, so it is drawn from pressure instead. Set Given to Pressure to tabulate it."
+            message(text)
+        plot(line, points, data)
+        if any(p["phase"].endswith("-L") for p in points + line):
+            small("L-H-L: liquid water, hydrate and liquid guest, above the vapor pressure of the guest.")
 
-st.markdown('''To cite this software, use the following article: [[doi: 10.1016/j.softx.2025.102422]](https://doi.org/10.1016/j.softx.2025.102422)''')
+def showMinimumConcentration():
+    if moleFractions is None:
+        message("Enter at least one gas under step 1.")
+        return
+    if customBeta is not None and not customBeta > 0:
+        message("Enter a positive βgas value.")
+        return
+    if not Twanted < Tfresh:
+        message("The temperature with inhibitor must be below the fresh-water temperature.")
+        return
+    if not 200 <= Twanted <= Tfresh <= 350:
+        message("Temperatures must be between 200 and 350 K.")
+        return
+    p = calculatePoint(moleFractions, "T", Tfresh, saltConcs, inhibitorConcs, customBeta)
+    if p["structure"] is None:
+        message("This gas has no hydrate equilibrium at the fresh-water temperature.")
+        return
+    scale = 1.8 if tempUnit == "°F" else 1.
+    small(f"Fresh water: s{p['structure']} hydrate, {p['phase']}, at {T_out(Tfresh):.2f} {tempUnit} and {pressureText(p['P'])} bar ({P_out(p['P'])*14.5038:.0f} psia). "
+          f"Lowering the temperature by {(Tfresh-Twanted)*scale:.2f} {tempUnit} at this pressure needs one of these, used alone:")
+    def rows(kind, names, limits):
+        body = ""
+        for i, name in enumerate(names):
+            conc = simFunctions.getConcentration(Tfresh, Twanted, kind, i, p["beta"])
+            body += f"<tr><td>{pretty(name)}</td><td>{'not reached' if conc is None else f'{conc:.1f}'}</td><td>{limits[i]:g}</td></tr>"
+        return body
+    c1, c2 = st.columns(2, gap="large")
+    for column, title, last, kind, names, limits in ((c1, "Salt", "Limit used", "salt", salts, [simFunctions.maxSaltConc]*len(salts)), (c2, "Organic inhibitor", "Maximum", "organic", inhibitors, maxConcs)):
+        with column:
+            st.markdown(f'<div class="tbl"><table><thead><tr><th>{title}</th><th>Minimum wt%</th><th>{last} (wt%)</th></tr></thead><tbody>{rows(kind, names, limits)}</tbody></table></div>', unsafe_allow_html=True)
+            small("wt% based on water amount. Solubility is not checked, so compare each value with the salt's solubility." if kind == "salt" else "wt% in the aqueous solution, up to the maximum of the correlation.")
 
-st.markdown('''Questions, suggestions, or bug reports? Please send an email to asum@mines.edu''')
+with st.container(key="results"):
+    if equilibriumTask:
+        st.markdown('<h2>7. Hydrate phase equilibrium</h2>', unsafe_allow_html=True)
+        problems = inputProblems()
+        if problems:
+            message(" · ".join(problems))
+        else:
+            showEquilibrium()
+    else:
+        st.markdown('<h2>4. Minimum inhibitor concentration</h2>', unsafe_allow_html=True)
+        showMinimumConcentration()
 
-st.header('Credits')
-st.markdown('''
-            Developed by Karsten Kunneman in collaboration with Prof. Amadeu K. Sum at the Colorado School of Mines
-            \nHydrate model: Klauda-Sandler fugacity model [[doi: 10.1021/ie000322b]](https://doi.org/10.1021/ie000322b)
-            \nInhibition model: HLS correlation [[doi: 10.1002/aic.16369]](https://doi.org/10.1002/aic.16369)
-            \nThis site is created with Streamlit''')
-st.markdown(f'''<a href="https://github.com/karstenkunneman/P2F-HydrateCalc">Github Repo</a>''', unsafe_allow_html=True)
+
+# ---------------------------------------------------------------- equations, references, disclaimer
+
+with st.container(key="method"):
+    st.markdown('<h2 id="method">How it is calculated</h2>', unsafe_allow_html=True)
+    st.markdown("**Fresh water: Klauda-Sandler model.** At equilibrium the fugacity of water is the same in the hydrate and in the liquid water or ice. The pressure or temperature is solved for structures I and II, and the more stable one is reported.")
+    st.latex(r"f_w^{H} = f_w^{L\ \mathrm{or}\ I}, \qquad f_w^{H} = P_w^{\beta}\,\exp\!\left[\frac{V_w^{\beta}\,(P-P_w^{\beta})}{RT}\right]\exp\!\left[\frac{\Delta\mu_w}{RT}\right]")
+    st.markdown("The guests lower the chemical potential of water through the fraction *θ* of each cage type *m* (with *ν* cages per water molecule) that guest *l* fills:")
+    st.latex(r"\frac{\Delta\mu_w}{RT} = \sum_m \nu_m \ln\!\Big(1-\sum_l \theta_{ml}\Big), \qquad \theta_{ml} = \frac{C_{ml}\,f_l}{1+\sum_j C_{mj}\,f_j}")
+    st.markdown("Guest fugacities *f* come from the Peng-Robinson-Stryjek-Vera equation of state, using the stable phase, and water activity from UNIFAC. Above the vapor pressure of a pure guest the phases are labeled L-H-L; for mixtures this label is approximate, because dew points are not calculated.")
+    st.markdown("**Inhibitors: Hu-Lee-Sum correlation.** The fresh-water temperature *T*₀ is lowered to *T* (both in K) at the same pressure:")
+    st.latex(r"T = \frac{T_0}{1 - \beta_{\mathrm{gas}}\,T_0 \ln a_w}, \qquad \ln a_w = \ln a_{w,\mathrm{salt}} + \sum_{k} \ln a_{w,\mathrm{OI},k}")
+    st.markdown("Salts and organic inhibitors (OI) use the same form in the effective mole fraction *X*:")
+    st.latex(r"\ln a_w = B_1 X + B_2 X^2 + B_3 X^3")
+    coefficients = [("Salts", -1.06152, 3.25726, -37.2263)] + [(pretty(r[0]), r[2], r[3], 0) for r in core.inhibitorData]
+    st.markdown('<table class="coef"><thead><tr><th>Species</th><th><i>B</i><sub>1</sub></th><th><i>B</i><sub>2</sub></th><th><i>B</i><sub>3</sub></th></tr></thead><tbody>'
+                + "".join("<tr>" + "".join(f"<td>{str(v).replace('-', '−')}</td>" for v in row) + "</tr>" for row in coefficients) + "</tbody></table>", unsafe_allow_html=True)
+    st.latex(r"X_{\mathrm{salt}} = \sum_{j}\sum_{i} \lvert z_{ij}\rvert\, \frac{n_{ij}}{\sum n_{ij} + n_{\mathrm{H_2O}}}, \qquad n_{ij} = \nu_{ij}\,\frac{w_j}{M_j}, \qquad n_{\mathrm{H_2O}} = \frac{100 - \sum_j w_j}{M_{\mathrm{H_2O}}}")
+    st.latex(r"X_{\mathrm{OI},k} = \frac{n_{\mathrm{OI},k}}{\sum n_{ij} + n_{\mathrm{H_2O}} + \sum_{k} n_{\mathrm{OI},k}}, \qquad n_{\mathrm{OI},k} = \frac{w_k}{\left(1 - w_k/100\right) M_k}")
+    st.markdown("""ZnCl₂ and ZnBr₂ inputs first pass through fitted conversion polynomials:""")
+    st.latex(r"\begin{aligned} w_{\mathrm{ZnCl_2}}^{\mathrm{eff}} &= -7.9293\times10^{-5}\,w^3 + 0.0081614\,w^2 + 0.56761\,w \\ w_{\mathrm{ZnBr_2}}^{\mathrm{eff}} &= -5.5266\times10^{-4}\,w^3 + 0.037216\,w^2 + 0.2608\,w \end{aligned}")
+    st.markdown('<h2 style="margin-top:28px">References</h2>', unsafe_allow_html=True)
+    st.markdown("""**To cite this tool:** K. Kunneman and A. K. Sum, “p2f-hydratecalc: A web Python-based tool for the prediction of natural gas hydrate equilibrium and inhibition.” [doi:10.1016/j.softx.2025.102422](https://doi.org/10.1016/j.softx.2025.102422)
+
+1. J. B. Klauda and S. I. Sandler, “A fugacity model for gas hydrate phase equilibria,” *Ind. Eng. Chem. Res.* **39** (2000). [doi:10.1021/ie000322b](https://doi.org/10.1021/ie000322b)
+2. J. B. Klauda and S. I. Sandler, “Phase behavior of clathrate hydrates: a model for single and multiple gas component hydrates,” *Chem. Eng. Sci.* **58** (2003). [doi:10.1016/S0009-2509(02)00435-9](https://doi.org/10.1016/S0009-2509%2802%2900435-9)
+3. Y. Hu, B. R. Lee and A. K. Sum, “Universal correlation for gas hydrates suppression temperature of inhibited systems: I. Single salts,” *AIChE Journal* **63**(11), 5111–5124 (2017). [doi:10.1002/aic.15846](https://doi.org/10.1002/aic.15846)
+4. Y. Hu, B. R. Lee and A. K. Sum, “Universal correlation for gas hydrates suppression temperature of inhibited systems: II. Mixed salts and structure type,” *AIChE Journal* **64**(6), 2240–2250 (2018). [doi:10.1002/aic.16116](https://doi.org/10.1002/aic.16116)
+5. Y. Hu, J.-H. Sa, B. R. Lee and A. K. Sum, “Universal correlation for gas hydrates suppression temperature of inhibited systems: III. Salts and organic inhibitors,” *AIChE Journal* **64**(11), 4097–4109 (2018). [doi:10.1002/aic.16369](https://doi.org/10.1002/aic.16369)
+
+Source code: [github.com/amadeusum/P2F-HydrateCalc](https://github.com/amadeusum/P2F-HydrateCalc)""")
+
+with st.container(key="foot"):
+    st.markdown("""<p class="disc first"><b>Disclaimer:</b> The model and predictions have been tested and verified to be accurate based on extensive comparison with available literature data. However, this web app is provided as is and as available without any warranties of any kind, either express or implied, including, but not limited to, implied warranties of use, merchantability, fitness for a particular purpose, and non-infringement.</p>
+<p class="disc">Developed by Karsten Kunneman in collaboration with Prof. Amadeu K. Sum at the Colorado School of Mines. Version 2 was developed with the assistance of Claude (Anthropic). ©2025, All Rights Reserved. Licensed under <a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA 4.0</a>.</p>""", unsafe_allow_html=True)

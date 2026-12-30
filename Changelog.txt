@@ -1,2 +1,20 @@
+Version 2.0.0 (2026.12)
+App
+1. New page layout, following the HLS Correlation web app. Results update after each entry.
+2. Plot with log pressure axis, following the near-vertical L-H-L line of guests that condense (C3H8, CO2, C2H6, i-C4H10, H2S)
+3. Input files can be .csv or .xlsx, with any column order and units. Data in the file are plotted and compared with the model.
+4. The minimum concentration calculation lists every salt and organic inhibitor at once
+5. beta_gas is the typical HLS value for the predicted structure, or a custom value (was fitted to the curve, which gave wrong units)
+6. Fixed mass fraction input, which converted with a Henry's law constant instead of the molar mass
+7. Fixed ZnBr2 (was ignored) and ZnCl2 (was also counted as ZnBr2)
+8. Fixed the target temperature conversion in the minimum concentration calculation for C and F
+Library (now in this repository, folder p2f_HydrateCalcLib)
+9. Correct vapor pressure constants for guests with one structure in the table (i-C4H10, O2), and mixtures with H2S, C5H12 or C6H14 in sII
+10. Results no longer depend on the order in which components are given
+11. Guest fugacities from the stable phase, and L-H-L and I-H-L labels where the guest is a liquid
+12. Solver checks convergence, uses more starting points, and no longer fails on its starting guess at high pressure
+13. Inhibited temperatures are also calculated below 0 C, as in the HLS Correlation web app
+
+Version 1.4.2
 1. Upgraded to p2f_HydrateCalcLib 0.1.0.9
 2. Fixed an issue with displaying more than 10 entries in the salt wt% input table
