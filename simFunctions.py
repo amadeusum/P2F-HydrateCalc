@@ -1,6 +1,6 @@
 #This work is licensed under the Creative Commons Attribution-ShareAlike 4.0 International License. To view a copy of this license, visit https://creativecommons.org/licenses/by-sa/4.0/.
 #Created by Karsten Kunneman and Amadeu K. Sum at the Colorado School of Mines
-#©2025, All Rights Reserved
+#©2026, All Rights Reserved
 
 import numpy
 import scipy
